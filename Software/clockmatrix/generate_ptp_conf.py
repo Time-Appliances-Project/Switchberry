@@ -38,12 +38,13 @@ clockAccuracy\t\t\t{clock_accuracy}
 """
 
 
-def generate_gm_multicast_conf(time_traceable: bool = True) -> str:
+def generate_gm_multicast_conf(time_traceable: bool = True, layer2: bool = False) -> str:
     clock_class = 6 if time_traceable else 248
     clock_accuracy = "0x21" if time_traceable else "0xFE"
+    transport_line = "network_transport\t\tL2\n" if layer2 else ""
     return f"""\
 [global]
-serverOnly\t\t\t1
+{transport_line}serverOnly\t\t\t1
 hybrid_e2e\t\t\t0
 inhibit_multicast_service\t0
 announceReceiptTimeout\t\t3
@@ -88,10 +89,12 @@ unicast_master_table\t\t1
 """
 
 
-def generate_client_multicast_conf() -> str:
-    return """\
+def generate_client_multicast_conf(layer2: bool = False) -> str:
+    transport_line = "network_transport\t\tL2\n" if layer2 else ""
+    first_step_threshold = "0.00002" if layer2 else "1"
+    return f"""\
 [global]
-dataset_comparison\t\tG.8275.x
+{transport_line}dataset_comparison\t\tG.8275.x
 G.8275.defaultDS.localPriority\t128
 serverOnly\t\t\t0
 clientOnly\t\t\t1
@@ -101,7 +104,7 @@ inhibit_multicast_service\t0
 announceReceiptTimeout\t\t3
 tx_timestamp_timeout\t\t10000
 free_running\t\t\t0
-first_step_threshold\t\t1
+first_step_threshold\t\t{first_step_threshold}
 logSyncInterval\t\t\t0
 ptp_minor_version\t\t0
 utc_offset\t\t\t37
@@ -132,8 +135,8 @@ def main():
     os.makedirs(args.outdir, exist_ok=True)
 
     if role == "GM":
-        if transport == "MULTICAST":
-            conf = generate_gm_multicast_conf(time_traceable)
+        if transport in ("MULTICAST", "L2"):
+            conf = generate_gm_multicast_conf(time_traceable, layer2=transport == "L2")
         else:
             conf = generate_gm_unicast_conf(time_traceable)
 
@@ -143,8 +146,8 @@ def main():
         print(f"Generated GM ({transport}) config: {out_path}")
 
     elif role == "CLIENT":
-        if transport == "MULTICAST":
-            conf = generate_client_multicast_conf()
+        if transport in ("MULTICAST", "L2"):
+            conf = generate_client_multicast_conf(layer2=transport == "L2")
         else:
             conf = generate_client_unicast_conf(master_ip)
 

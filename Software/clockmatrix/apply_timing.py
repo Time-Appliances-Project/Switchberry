@@ -6,7 +6,7 @@ from typing import Dict, Tuple
 
 # Import your existing config logic
 # Make sure config.py (the wizard/validate script) is in the same directory or PYTHONPATH.
-from config import TimingConfig, load_config, derive_plan, PtpRole, TimeFreqRole
+from config import TimingConfig, SmaDirection, load_config, derive_plan, PtpRole, TimeFreqRole
 
 # ---------- Constants ----------
 DCO_FREQ_HZ = 500_000_000  # 500 MHz nominal DCO frequency (default for 8A3400x)
@@ -165,6 +165,8 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
     # 1. CM4 <-> DPLL OUT2 / IN2 mux (your 10,11,14,16 gpios)
     # ----------------------------------------------------------------------
     sma1_cfg = next(s for s in cfg.smas if s.name == "SMA1")
+    sma2_cfg = next(s for s in cfg.smas if s.name == "SMA2")
+    raw_cm4_pps = sma2_cfg.direction == SmaDirection.CM4_PPS.value
 
     if ptp_role == PtpRole.GM:
         # CM4 is GM: DPLL Q11 (Ch6 1PPS) should go TO CM4 1PPS input.
@@ -179,10 +181,13 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
         print(f"Setup CLK0N to potentially come from SMA2")
         run(["gpioset", "-t", "0", "-c", "gpiochip2", "14=0"], dry_run=dry_run)
     else:
-        # CM4 is CLIENT or NONE: CM4 1PPS goes TO DPLL input 2.
-        # CM4 multiplexer, output 2, CM4_MUX_SEL[1:0] = 2'b01
-        print("CM4 is PTP CLIENT/NONE: route CM4 1PPS -> DPLL IN2")
-        run(["gpioset", "-t", "0", "-c", "gpiochip2", "10=1", "11=0"], dry_run=dry_run)        
+        if raw_cm4_pps:
+            # U30 S3 and U24 S4 connect ETH_SYNC_OUT to User SMA3.
+            print("Debug route: raw CM4 PPS to User SMA3")
+            run(["gpioset", "-t", "0", "-c", "gpiochip2", "10=0", "11=1", "2=1", "3=1"], dry_run=dry_run)
+        else:
+            print("CM4 is PTP CLIENT/NONE: route CM4 1PPS -> DPLL IN2")
+            run(["gpioset", "-t", "0", "-c", "gpiochip2", "10=1", "11=0"], dry_run=dry_run)
         # 14=1: enable CM4 PPS path towards DPLL IN2 (per your comment)
         print("Setup CLK0N to potentially come from CM4")
         run(["gpioset", "-t", "0", "-c", "gpiochip2", "14=1"], dry_run=dry_run)
@@ -244,7 +249,6 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
         run(["gpioset", "-t", "0", "-c", "gpiochip2", "0=0", "1=0"], dry_run=dry_run)
 
     # --- SMA2 front-end mux ---
-    sma2_cfg = next(s for s in cfg.smas if s.name == "SMA2")
     if sma2_cfg.direction == "INPUT":
         # SMA2 as input to DPLL IN2 , output 3, SMA2_MUX_SEL[1:0] = 2'b10
         print(f"SMA2 ({get_user_sma_name('SMA2')}) as INPUT: route SMA2 -> DPLL IN2")
@@ -253,7 +257,7 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
         # DPLL OUT3 -> SMA2 , output 2, SMA2_MUX_SEL[1:0] = 2'b01
         print(f"SMA2 ({get_user_sma_name('SMA2')}) as OUTPUT: route DPLL OUT3 -> SMA2")
         run(["gpioset", "-t", "0", "-c", "gpiochip2", "2=1", "3=0"], dry_run=dry_run)
-    else:
+    elif not raw_cm4_pps:
         # UNUSED: route to unused / floating, output 1, SMA2_MUX_SEL[1:0] = 2'b00
         print(f"SMA2 ({get_user_sma_name('SMA2')}) UNUSED: floating/unused (SMA2_MUX_SEL=00)")
         run(["gpioset", "-t", "0", "-c", "gpiochip2", "2=0", "3=0"], dry_run=dry_run)
@@ -729,6 +733,11 @@ def configure_dpll_outputs(cfg: TimingConfig, dry_run: bool = False):
 def apply_timing(config_path: str, dry_run: bool = False):
     print(f"Loading timing config from: {config_path}")
     cfg = load_config(config_path)
+    plan = derive_plan(cfg)
+    if plan.errors:
+        for error in plan.errors:
+            print("ERROR:", error)
+        raise SystemExit(1)
 
     print("\n[1/3] Configuring board multiplexers (gpioset)...")
     configure_muxes(cfg, dry_run=dry_run)

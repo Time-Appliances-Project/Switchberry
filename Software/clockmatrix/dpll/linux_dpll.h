@@ -16,11 +16,11 @@ typedef enum {
 
 /* ---------- SPI device (Linux spidev) ---------- */
 
-/* Open /dev/spidevX.Y with given speed (Hz) and mode (0..3).
+/* Open and exclusively lock /dev/spidevX.Y with given speed (Hz) and mode (0..3).
  * Returns a file descriptor >= 0 on success, or -1 on error. */
 int  dpll_spi_open(const char *dev_path, uint32_t hz, uint8_t mode);
 
-/* Close fd from dpll_spi_open(). Safe to call with fd<0. */
+/* Close fd from dpll_spi_open() and release its lock. Safe if fd < 0. */
 void dpll_spi_close(int fd);
 
 /* ---------- Page computation (unchanged from wiwistick) ---------- */

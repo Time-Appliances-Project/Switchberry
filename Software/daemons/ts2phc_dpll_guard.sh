@@ -144,7 +144,7 @@ start_ts2phc() {
       fi
 
       # Parse servo state lines like:
-      #   "... /dev/ptp0 offset 5 s2 freq -4919"
+      #   "... /dev/ptpN offset 5 s2 freq -4919"
       # s1=unlocked, s2=locked
       if [[ "$line" =~ [[:space:]]offset[[:space:]]+(-?[0-9]+)[[:space:]]+s([0-9]+)[[:space:]] ]]; then
         last_offset="${BASH_REMATCH[1]}"

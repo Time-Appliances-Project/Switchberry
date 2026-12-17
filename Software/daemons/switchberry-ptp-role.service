@@ -2,8 +2,8 @@
 
 [Unit]
 Description=Switchberry PTP role decider (GM vs CLIENT)
-After=apply_timing.service
-Wants=apply_timing.service
+After=switchberry-apply-timing.service
+Wants=switchberry-apply-timing.service
 
 [Service]
 Type=oneshot

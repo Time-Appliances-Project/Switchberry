@@ -6,24 +6,30 @@ This directory contains the **systemd services** that bring up Switchberry’s t
 
 ## Boot / runtime service chain
 
-The system is intended to start in this order:
+`switchberry-phy-recovery.service` checks the native CM4 Ethernet PHY after the
+hardware sanity check and before NetworkManager or timing setup. If PHY attach
+fails, it tries a live reattach first. Before networking starts, it also tries
+one rebind if `eth0` has a higher clock number and index 0 is free. PTP daemons
+open the clock for `eth0` after recovery, even if its number is still higher.
 
 ```mermaid
 sequenceDiagram
-    participant Boot as System Boot
+    participant Sanity as Hardware sanity check
+    participant Recovery as CM4 PHY recovery
+    participant Network as NetworkManager
     participant Apply as apply-timing.service
     participant Init as full-init.service
     participant Monitor as dpll-monitor.service
     participant Role as ptp-role.service
     participant PTP as PTP Daemons
 
-    Note over Boot,PTP: Systemd Dependency Chain
-
-    Boot->>Apply: 1. Program 8A34004 (DPLL)
-    Apply->>Init: 2. Initialize Switch (KSZ9567)
-    Init->>Monitor: 3. Start DPLL Monitor
-    Init->>Role: 4. Determine PTP Role
-    Role->>PTP: 5. Launch ptp4l / ts2phc
+    Sanity->>Recovery: Check or reattach the CM4 PHY
+    Recovery->>Network: Start networking
+    Network->>Apply: Program 8A34004 (DPLL)
+    Apply->>Init: Initialize Switch (KSZ9567)
+    Init->>Monitor: Start DPLL Monitor
+    Init->>Role: Determine PTP Role
+    Role->>PTP: Launch ptp4l / ts2phc
 ```
 
 1. **Init DPLL + board multiplexers**
@@ -74,6 +80,13 @@ sequenceDiagram
 
 ## Key config
 
+For a direct CM4 PHY PPS measurement on V6, select the **CM4_PPS debug
+output** for User SMA3 in the configuration wizard. In the JSON it is the
+`SMA2` entry with `"direction": "CM4_PPS"`. Use PTP `CLIENT` mode and
+set `cm4.used_as_source` to `false`, since User SMA3 and the DPLL share
+the CM4 PPS mux. The normal CM4 PPS monitor enables the output after PTP
+locks. For a direct Ethernet bench link, select `L2` PTP transport.
+
 - **Timing config (used at boot):** `/etc/startup-dpll.json`  
   Consumed by `switchberry-apply-timing.service` via `apply_timing.py`.
 
@@ -109,6 +122,24 @@ sudo make uninstall
 ```
 
 ---
+
+## GPS grandmaster leap-second data
+
+`ts2phc` uses `/usr/share/zoneinfo/leap-seconds.list` from Debian's `tzdata`
+package to convert GPS-provided UTC to TAI. An expired list prevents the GPS
+grandmaster from synchronizing. Before cloning an image, update the package and
+check the expiry date:
+
+```bash
+sudo apt update
+sudo apt install --only-upgrade tzdata
+expiry=$(awk '$1 == "#@" {print $2}' /usr/share/zoneinfo/leap-seconds.list)
+date -u -d "@$((expiry - 2208988800))"
+```
+
+If APT reports that repository signatures are not yet valid, check the system
+clock against a valid GPS fix before retrying. After reboot, check that
+`ts2phc-switchberry.service` converges in NMEA mode.
 
 ## Testing NTP
 

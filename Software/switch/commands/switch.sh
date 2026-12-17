@@ -153,6 +153,12 @@ switch_init() {
 		ksz9567_spi_write16 $(ksz9567_get_port_register $i 0xc00) 0x1a9
 		ksz9567_spi_write16 $(ksz9567_get_port_register $i 0xc02) 0xf3
 	done
+
+	# V6 port 6 connects to the CM4 through the KSZ9031.
+	# Raw CM4 PPS calibration transfers 305 ns from RX to TX,
+	# preserving the combined latency used for PTP path-delay measurement.
+	ksz9567_spi_write16 $(ksz9567_get_port_register 5 0xc00) 0x006e
+	ksz9567_spi_write16 $(ksz9567_get_port_register 5 0xc02) 0x015e
 	
 
 

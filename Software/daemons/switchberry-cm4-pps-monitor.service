@@ -13,7 +13,7 @@ Restart=always
 RestartSec=2
 
 # Optional overrides:
-# Environment=PTP_DEVICE=/dev/ptp0
+# PTP_DEVICE can override automatic discovery of the eth0 hardware clock.
 # Environment=CLIENT_UNIT=ptp4l-switchberry-client.service
 # Environment=LOCK_STABLE_COUNT=3
 # Environment=REQUIRE_PMC_SLAVE=1

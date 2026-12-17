@@ -1,0 +1,35 @@
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2711";
+
+	/* Applied only to the running tree after the native PHY answers at 2. */
+	fragment@0 {
+		target-path = "/scb/ethernet@7d580000/mdio@e14/ethernet-phy@0";
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+
+	fragment@1 {
+		target-path = "/scb/ethernet@7d580000/mdio@e14";
+		__overlay__ {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			cm4_phy_alt: ethernet-phy@2 {
+				compatible = "ethernet-phy-ieee802.3-c22";
+				reg = <2>;
+				led-modes = <0 8>;
+			};
+		};
+	};
+
+	fragment@2 {
+		target-path = "/scb/ethernet@7d580000";
+		__overlay__ {
+			phy-handle = <&cm4_phy_alt>;
+		};
+	};
+};

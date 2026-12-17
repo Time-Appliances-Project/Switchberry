@@ -15,6 +15,7 @@ PREFIX        ?= /usr
 SYSTEMD_DIR   ?= $(PREFIX)/lib/systemd/system
 SBIN_DIR      ?= /usr/local/sbin
 CONF_DIR      ?= /etc/switchberry
+LIB_DIR       ?= /usr/local/lib/switchberry
 GPSD_DEFAULT_FILE ?= /etc/default/gpsd
 
 INSTALL ?= install
@@ -29,6 +30,7 @@ SERVICE_FILES := \
     switchberry-apply-timing.service \
     switchberry-apply-network.service \
     switchberry-full-init.service \
+    switchberry-phy-recovery.service \
     switchberry-dpll-monitor.service \
     switchberry-ptp-role.service \
     ts2phc-switchberry.service \
@@ -50,6 +52,8 @@ SCRIPT_FILES := \
     switchberry_cm4_pps_monitor.sh \
     switchberry-ptp-role.sh \
     switchberry-dhcp-watchdog.sh \
+    switchberry-phy-recovery.sh \
+    switchberry-phy-reattach.sh \
     switchberry_phc2sys_guard.sh \
     switchberry_chrony_guard.sh
 
@@ -79,6 +83,7 @@ CONF_FILES_MISSING    := $(filter-out $(CONF_FILES_EXISTING),$(CONF_FILES))
 # Core boot chain (required)
 SERVICES_CORE := \
     switchberry-sanity.service \
+    switchberry-phy-recovery.service \
     switchberry-apply-network.service \
     switchberry-apply-timing.service \
     switchberry-full-init.service \
@@ -124,7 +129,7 @@ ENABLE_DEFAULT := $(SERVICES_CORE) $(SERVICES_ROLE_ORCH)
 
 .PHONY: all help \
         install uninstall \
-        install-services install-scripts install-configs install-gpsd-config \
+        install-services install-scripts install-configs install-gpsd-config install-phy-overlay \
         daemon-reload enable disable \
         start stop restart status logs \
         start-core stop-core restart-core \
@@ -161,7 +166,7 @@ help:
 # Install
 # ---------------------------
 
-install: install-services install-scripts install-configs install-gpsd-config daemon-reload #enable
+install: install-services install-scripts install-configs install-gpsd-config install-phy-overlay daemon-reload #enable
 	@echo "Install complete."
 
 install-services:
@@ -207,6 +212,10 @@ install-gpsd-config:
 		echo "  WARNING: GPSD config source '$(GPSD_CONF_SRC)' not found, skipping."; \
 	fi
 
+install-phy-overlay:
+	$(INSTALL) -d "$(DESTDIR)$(LIB_DIR)"
+	$(INSTALL) -m 0644 switchberry-cm4-phy-alt.dts "$(DESTDIR)$(LIB_DIR)/switchberry-cm4-phy-alt.dts"
+
 uninstall:
 	@echo "Removing systemd units from $(SYSTEMD_DIR)"
 	@for f in $(SERVICE_FILES); do \
@@ -225,6 +234,7 @@ uninstall:
 	done
 	@echo "Removing GPSD default config from $(GPSD_DEFAULT_FILE)"
 	rm -f "$(GPSD_DEFAULT_FILE)"
+	rm -f "$(DESTDIR)$(LIB_DIR)/switchberry-cm4-phy-alt.dts"
 
 # ---------------------------
 # Systemd helpers

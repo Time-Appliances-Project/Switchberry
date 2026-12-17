@@ -4,7 +4,7 @@ set -euo pipefail
 # switchberry_chrony_guard.sh
 #
 # Supervises chrony as an NTP server using the CM4 Ethernet NIC PHC
-# (/dev/ptp0) as a refclock. Only runs in GM+GPS mode.
+# through phc2sys. Only runs in GM+GPS mode.
 #
 # Gating: ts2phc status file must be OK (PHC has accurate GPS time).
 #

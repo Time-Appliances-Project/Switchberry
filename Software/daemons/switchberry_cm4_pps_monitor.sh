@@ -16,7 +16,7 @@ set -euo pipefail
 
 # ---- Tunables (override via environment) ----
 CLIENT_UNIT="${CLIENT_UNIT:-ptp4l-switchberry-client.service}"
-PTP_DEVICE="${PTP_DEVICE:-/dev/ptp0}"
+PTP_DEVICE="${PTP_DEVICE:-}"
 TESTPTP_BIN="${TESTPTP_BIN:-testptp}"
 
 # How often to re-check lock status
@@ -80,7 +80,24 @@ enable_pps() {
 }
 
 disable_pps() {
-  "$TESTPTP_BIN" -d "$PTP_DEVICE" -L "${PPS_OUT_CH},0" >/dev/null 2>&1 || true
+  local pins
+  pins=$(timeout -k 2s 4s "$TESTPTP_BIN" -d "$PTP_DEVICE" -l) || return 1
+  if ! awk -v ch="$PPS_OUT_CH" '$4 == ch && $6 == 2 { active=1 } END { exit !active }' <<< "$pins"; then
+    return 0
+  fi
+  # bcm-phy-ptp rearms the output around the PHC second boundary.
+  # Request cancellation halfway through the second to reduce contention.
+  timeout -k 2s 4s python3 - "$PTP_DEVICE" <<'PY' || return 1
+import sys
+import time
+
+with open(sys.argv[1], "rb", buffering=0) as device:
+    clock_id = (~device.fileno() << 3) | 3
+    phase_ns = time.clock_gettime_ns(clock_id) % 1_000_000_000
+    time.sleep(((500_000_000 - phase_ns) % 1_000_000_000) / 1e9)
+PY
+  timeout -k 2s 4s "$TESTPTP_BIN" -d "$PTP_DEVICE" -i "$PPS_OUT_CH" -p 0 >/dev/null &&
+    timeout -k 2s 4s "$TESTPTP_BIN" -d "$PTP_DEVICE" -L "${PPS_OUT_CH},0" >/dev/null
 }
 
 # Sets FAIL_REASON and returns:
@@ -130,6 +147,19 @@ if ! command -v "$TESTPTP_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
+if [[ -z "$PTP_DEVICE" ]]; then
+  # The PHC number can change if the CM4 Ethernet driver is rebound.
+  PTP_DEVICE=$(ethtool -T eth0 2>/dev/null | awk '
+    $1 == "PTP" && $2 == "Hardware" && $3 == "Clock:" && $4 ~ /^[0-9]+$/ {
+      print "/dev/ptp" $4
+    }
+  ' || true)
+fi
+
+if [[ -z "$PTP_DEVICE" ]]; then
+  log "ERROR: eth0 has no PTP hardware clock"
+  exit 1
+fi
 if [[ ! -e "$PTP_DEVICE" ]]; then
   log "ERROR: PTP device $PTP_DEVICE not found"
   exit 1
@@ -147,7 +177,8 @@ cleanup() {
     disable_pps
   fi
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 log "Starting PPS monitor: unit=$CLIENT_UNIT dev=$PTP_DEVICE poll=${POLL_INTERVAL_SEC}s samples=$OFFSET_SAMPLES thr=±${OFFSET_ABS_MAX_NS}ns"
 
@@ -166,8 +197,8 @@ while true; do
   else
     if (( pps_enabled == 1 )); then
       log "Conditions failed: disabling PPS output: $FAIL_REASON"
-      disable_pps
       pps_enabled=0
+      disable_pps
       log "PPS output disabled"
     fi
   fi

@@ -7,6 +7,7 @@
 #include <unistd.h>      // usleep, close
 #include <fcntl.h>
 #include <errno.h>
+#include <sys/file.h>
 #include <sys/ioctl.h>
 #include <linux/spi/spidev.h>
 
@@ -14,9 +15,21 @@
 
 int dpll_spi_open(const char *dev_path, uint32_t hz, uint8_t mode)
 {
-    int fd = open(dev_path, O_RDWR);
+    int fd = open(dev_path, O_RDWR | O_CLOEXEC);
     if (fd < 0) {
         perror("open spidev");
+        return -1;
+    }
+
+    /* The page register is shared. Hold the device lock for the whole
+     * operation, including any page changes and read-modify-write sequences. */
+    int rc;
+    do {
+        rc = flock(fd, LOCK_EX);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        perror("lock spidev");
+        close(fd);
         return -1;
     }
 

@@ -10,7 +10,7 @@
 	compatible = "brcm,bcm2835";
 
 
-	fragment@0 { // ksz9031 rgmii phy between ksz9567 and CM4
+	fragment@0 { // Board-side KSZ9031 PHY management bus
 		target-path = "/";
 		__overlay__ {
 			mdio0: mdio {
@@ -20,9 +20,10 @@
 				#address-cells = <1>;
 				#size-cells = <0>;
 				status = "okay";
-				phy1: ethernet-phy@0 {
+				/* The CM4 MAC uses the native PHY from its base device tree. */
+				switchberry_phy: ethernet-phy@0 {
 					compatible = "ethernet-phy-ieee802.3-c22";
-					reg = <2>;
+					reg = <0>;
 					//reset-gpios = <&gpio 24 GPIO_ACTIVE_LOW>; // brd_rst_n cm4 pin 45 gpio 24	
 				};
 			};

@@ -1,0 +1,22 @@
+[Unit]
+Description=Switchberry CM4 Ethernet PHY boot recovery
+Wants=switchberry-sanity.service
+After=switchberry-sanity.service
+Before=network-pre.target NetworkManager.service switchberry-apply-network.service
+Before=switchberry-apply-timing.service switchberry-full-init.service
+Before=switchberry-ptp-role.service
+Before=ts2phc-switchberry.service ptp4l-switchberry-gm.service ptp4l-switchberry-client.service
+Before=switchberry-cm4-pps-monitor.service switchberry-phc2sys.service switchberry-chrony.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /usr/local/sbin/switchberry-phy-recovery.sh
+StateDirectory=switchberry-phy-recovery
+StateDirectoryMode=0750
+RuntimeDirectory=switchberry-phy-recovery
+RuntimeDirectoryMode=0750
+TimeoutStartSec=60s
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

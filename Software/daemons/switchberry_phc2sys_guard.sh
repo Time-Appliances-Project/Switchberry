@@ -4,7 +4,7 @@ set -euo pipefail
 # switchberry_phc2sys_guard.sh
 #
 # Supervises phc2sys to sync system clock (CLOCK_REALTIME) from the CM4
-# Ethernet NIC PHC (/dev/ptp0).
+# Ethernet NIC PHC (resolved through eth0).
 #
 # Works in two modes based on PTP role:
 #

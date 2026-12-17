@@ -25,6 +25,7 @@ class SmaDirection(Enum):
     INPUT = "INPUT"
     OUTPUT = "OUTPUT"
     UNUSED = "UNUSED"
+    CM4_PPS = "CM4_PPS"              # Debug route to User SMA3
 
 
 # ---------- Dataclasses for config ----------
@@ -70,7 +71,7 @@ class NetworkConfig:
 
 @dataclass
 class PtpConfig:
-    transport: str = "UNICAST"        # "UNICAST" or "MULTICAST"
+    transport: str = "UNICAST"        # "UNICAST", "MULTICAST", or "L2"
     master_ip: Optional[str] = None   # Only for CLIENT + UNICAST
     time_traceable: bool = True       # GM: advertise timeTraceable flag
 
@@ -285,6 +286,11 @@ def derive_plan(cfg: TimingConfig) -> DerivedPlan:
 
     # d) SMA consistency checks + special SMA1 rules
     for sma in cfg.smas:
+        if sma.direction == SmaDirection.CM4_PPS.value:
+            if sma.name != "SMA2" or ptp_role != PtpRole.CLIENT:
+                errors.append("Raw CM4 PPS is available on User SMA3 in PTP CLIENT mode.")
+            if cfg.cm4.used_as_source:
+                errors.append("User SMA3 and the DPLL share the CM4 PPS mux. Choose one destination.")
         if sma.direction == SmaDirection.OUTPUT.value:
             # SMA1 special: shares path with CM4 PPS, only 1PPS, and not allowed when GM
             if sma.name == "SMA1":
@@ -440,6 +446,8 @@ def validate_config(cfg: TimingConfig) -> DerivedPlan:
         
         if sma.direction == SmaDirection.INPUT.value:
             print(f"  {label}: INPUT, role={sma.role}, priority={sma.priority}, frequency={sma.frequency_hz}")
+        elif sma.direction == SmaDirection.CM4_PPS.value:
+            print(f"  {label}: DEBUG, raw CM4 PHY PPS")
         elif sma.direction == SmaDirection.OUTPUT.value:
             if sma.name == "SMA1":
                 if ptp_role == PtpRole.GM:
@@ -557,8 +565,8 @@ def run_wizard(path: str) -> None:
         print("\nPTP Transport:")
         print("  UNICAST   : Point-to-point PTP (recommended for most deployments).")
         print("  MULTICAST : Standard multicast PTP (simpler, but noisier on the network).")
-        ptp_transport = input("  PTP transport (UNICAST/MULTICAST) [UNICAST]: ").strip().upper() or "UNICAST"
-        if ptp_transport not in ("UNICAST", "MULTICAST"):
+        ptp_transport = input("  PTP transport (UNICAST/MULTICAST/L2) [UNICAST]: ").strip().upper() or "UNICAST"
+        if ptp_transport not in ("UNICAST", "MULTICAST", "L2"):
             print("  Unknown transport, defaulting to UNICAST.")
             ptp_transport = "UNICAST"
         
@@ -722,6 +730,10 @@ def run_wizard(path: str) -> None:
             print(f"  Note: {user_name} is Input or Output (Configurable Freq).")
             prompt = "  Direction (INPUT/OUTPUT/UNUSED) [UNUSED]: "
             allowed = {"INPUT", "OUTPUT", "UNUSED"}
+            if role_str == PtpRole.CLIENT.value:
+                print("  Debug: CM4_PPS routes the raw CM4 PHY pulse directly to this connector.")
+                prompt = "  Direction (INPUT/OUTPUT/CM4_PPS/UNUSED) [UNUSED]: "
+                allowed.add(SmaDirection.CM4_PPS.value)
 
 
         d = input(prompt).strip().upper() or "UNUSED"
@@ -729,7 +741,10 @@ def run_wizard(path: str) -> None:
             print("  Unknown or invalid direction for this mode, defaulting to UNUSED.")
             d = "UNUSED"
 
-        if d == "INPUT":
+        if d == SmaDirection.CM4_PPS.value:
+            cm4_cfg = Cm4Config(used_as_source=False)
+            smas.append(SmaConfig(name=hw_name, direction=d, frequency_hz=1))
+        elif d == "INPUT":
             r = input("  Role (TIME_ONLY/FREQ_ONLY/TIME_AND_FREQ) [TIME_AND_FREQ]: ").strip().upper() or "TIME_AND_FREQ"
             if r not in ("TIME_ONLY", "FREQ_ONLY", "TIME_AND_FREQ"):
                 print("  Unknown role, defaulting to TIME_AND_FREQ.")

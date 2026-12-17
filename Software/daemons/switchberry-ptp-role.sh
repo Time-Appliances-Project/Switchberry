@@ -23,6 +23,9 @@ case "${ROLE}" in
     GM)
         echo "[switchberry-ptp-role] Configuring as GRANDMASTER"
 
+        # The PPS monitor must release the PHC pin before ts2phc uses it.
+        systemctl stop switchberry-cm4-pps-monitor.service ptp4l-switchberry-client.service
+
         # Start GM stack (gpspipe-socat creates /dev/gps-ts2phc for ts2phc)
         systemctl start gpspipe-socat.service || true
         systemctl start ts2phc-switchberry.service || true
@@ -34,13 +37,13 @@ case "${ROLE}" in
         # NTP server (chrony with PHC refclock, GM+GPS only)
         systemctl start switchberry-chrony.service || true
 
-        # Optional cleanup: stop client stack if running
-        systemctl stop ptp4l-switchberry-client.service 2>/dev/null || true
-	systemctl stop switchberry-cm4-pps-monitor.service || true
         ;;
 
     CLIENT)
         echo "[switchberry-ptp-role] Configuring as CLIENT"
+
+        # Stop the old PHC servo before the client or PPS monitor opens it.
+        systemctl stop ptp4l-switchberry-gm.service ts2phc-switchberry.service switchberry-chrony.service
 
         # Start client stack (you'll define these separately)
         systemctl start ptp4l-switchberry-client.service || true
@@ -49,10 +52,6 @@ case "${ROLE}" in
         # System clock sync (PHC -> CLOCK_REALTIME)
         systemctl start switchberry-phc2sys.service || true
 
-        # Optional cleanup: stop GM stack if running
-        systemctl stop ts2phc-switchberry.service 2>/dev/null || true
-        systemctl stop ptp4l-switchberry-gm.service 2>/dev/null || true
-        systemctl stop switchberry-chrony.service 2>/dev/null || true
         ;;
 
     NONE|""|*)
