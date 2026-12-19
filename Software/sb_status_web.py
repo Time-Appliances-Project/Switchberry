@@ -12,6 +12,7 @@ auto-generated on first run.
 Usage:
     sudo python3 sb_status_web.py [--port 8080] [--https-port 8443]
 """
+from http import HTTPStatus
 import http.server
 import ssl
 import subprocess
@@ -22,6 +23,14 @@ import argparse
 import html
 import threading
 import tempfile
+import stat
+from pathlib import Path
+from urllib.parse import parse_qs
+
+if (Path(__file__).parent / "clockmatrix" / "config.py").is_file():
+    from clockmatrix import config as timing_config
+else:
+    import config as timing_config
 
 DEFAULT_PORT = 8080
 DEFAULT_HTTPS_PORT = 8443
@@ -29,6 +38,7 @@ CONFIG_PATH = "/etc/startup-dpll.json"
 DPLLTOOL = "/usr/local/sbin/dplltool"
 CERT_DIR = "/etc/switchberry"
 CERT_FILE = os.path.join(CERT_DIR, "status-web.pem")
+CONFIG_WRITE_LOCK = threading.Lock()
 
 SERVICES = [
     "switchberry-sanity.service",
@@ -63,6 +73,65 @@ def esc(val):
     if val is None:
         return "N/A"
     return html.escape(str(val))
+
+
+def read_timing_config(path):
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict) or not isinstance(config.get("gps"), dict):
+        raise ValueError("The timing configuration has no GPS settings.")
+    smas = config.get("smas", [])
+    if (any(not isinstance(config.get(key, {}), dict) for key in ("ptp", "cm4", "synce", "network"))
+            or not isinstance(smas, list) or any(not isinstance(sma, dict) for sma in smas)):
+        raise ValueError("The timing configuration has invalid device settings.")
+    return config
+
+
+def write_timing_config(path, config, revision):
+    original = path.stat()
+    file = tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent,
+                                       prefix=f".{path.name}.", delete=False)
+    temp_path = Path(file.name)
+    try:
+        with file:
+            json.dump(config, file, indent=2)
+            file.write("\n")
+            file.flush()
+            temporary = temp_path.stat()
+            if (original.st_uid, original.st_gid) != (temporary.st_uid, temporary.st_gid):
+                os.chown(temp_path, original.st_uid, original.st_gid)
+            temp_path.chmod(stat.S_IMODE(original.st_mode))
+            os.fsync(file.fileno())
+        if path.stat().st_mtime_ns != revision:
+            raise ValueError("Settings changed while saving. Review the latest values and try again.")
+        os.replace(temp_path, path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
+def read_verified_cable_delay():
+    try:
+        return timing_config.parse_gps_cable_delay(
+            Path(timing_config.GPS_CABLE_DELAY_READBACK).read_text(encoding="ascii")
+        )
+    except (OSError, ValueError):
+        return None
+
+
+def navigation(active):
+    tabs = (("Status", "/status"), ("Configuration", "/config"))
+    links = []
+    for label, path in tabs:
+        selected = ' aria-current="page"' if label == active else ""
+        links.append(f'<a href="{path}"{selected}>{label}</a>')
+    return '<nav aria-label="Switchberry">' + "".join(links) + '</nav>'
+
+
+NAV_STYLE = """
+nav { display: flex; gap: 8px; margin: 16px 0; }
+nav a { display: block; padding: 8px 14px; border: 1px solid #46547b;
+        border-radius: 5px; color: #c3cdf1; text-decoration: none; }
+nav a[aria-current=page] { background: #0f3460; border-color: #4382ab; color: #fff; }
+"""
 
 
 def ensure_self_signed_cert():
@@ -502,6 +571,7 @@ def build_html():
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Switchberry Status — {hostname}</title>
     <style>
+        {NAV_STYLE}
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         body {{
             font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
@@ -553,6 +623,7 @@ def build_html():
 <body>
     <h1>🍓 Switchberry</h1>
     <p class="subtitle">Timing Appliance Status Dashboard</p>
+    {navigation("Status")}
     <p class="refresh">
         Auto-refresh:
         <select id="refreshRate" onchange="setRefresh(this.value)">
@@ -644,7 +715,254 @@ def build_html():
     return page
 
 
+TIME_ROLES = (("", "Ignored"), ("TIME_ONLY", "Time only"), ("TIME_AND_FREQ", "Time and frequency"))
+INPUT_ROLES = (*TIME_ROLES, ("FREQ_ONLY", "Frequency only"))
+YES_NO = ((False, "No"), (True, "Yes"))
+PRIORITY = (0, timing_config.MAX_INPUT_PRIORITY)
+FREQUENCY = (1, timing_config.MAX_SMA_FREQUENCY_HZ)
+DELAY = (timing_config.GPS_CABLE_DELAY_MIN_NS, timing_config.GPS_CABLE_DELAY_MAX_NS)
+
+CONFIG_FIELDS = (
+    ("GPS receiver", (
+        ("gps.present", "Onboard GPS present", YES_NO, False),
+        ("gps.role", "Timing role", TIME_ROLES, None),
+        ("gps.priority", "Priority (0 is highest)", PRIORITY, None),
+        ("gps.cable_delay_ns", "Antenna cable delay (ns)", DELAY, None),
+    )),
+    ("PTP", (
+        ("ptp_role", "Role", (("NONE", "Disabled"), ("GM", "Grandmaster"), ("CLIENT", "Client")), "NONE"),
+        ("ptp.transport", "Transport", (("UNICAST", "Unicast"), ("MULTICAST", "Multicast"), ("L2", "Layer 2")), "UNICAST"),
+        ("ptp.master_ip", "Unicast grandmaster IPv4 address", "text", None),
+        ("ptp.time_traceable", "Advertise time traceable", YES_NO, True),
+    )),
+    ("Timing sources", (
+        ("cm4.used_as_source", "Use CM4 PPS", YES_NO, False),
+        ("cm4.role", "CM4 role", TIME_ROLES, None),
+        ("cm4.priority", "CM4 priority", PRIORITY, None),
+        ("synce.used_as_source", "Use SyncE", YES_NO, False),
+        ("synce.recover_port", "SyncE recovery port", (1, 5), None),
+        ("synce.priority", "SyncE priority", PRIORITY, None),
+    )),
+    ("Ethernet", (
+        ("network.mode", "Address mode", (("DHCP", "DHCP"), ("STATIC", "Static")), "DHCP"),
+        ("network.ip_address", "Static IPv4 address", "text", None),
+        ("network.cidr", "Static prefix length", (0, 32), 24),
+        ("network.gateway", "Static gateway", "text", None),
+        ("network.dns", "Static DNS servers", "text", None),
+    )),
+)
+
+
+def config_groups():
+    groups = list(CONFIG_FIELDS)
+    for port in range(1, 5):
+        directions = [("UNUSED", "Unused"), ("INPUT", "Input")]
+        if port != 1:
+            directions.append(("OUTPUT", "Output"))
+        if port == 3:
+            directions.append(("CM4_PPS", "Raw CM4 PPS (debug)"))
+        name = timing_config.user_to_hw_sma(f"SMA{port}")
+        groups.append((f"User SMA{port}", (
+            (f"{name}.direction", "Direction", tuple(directions), "UNUSED"),
+            (f"{name}.role", "Input role", INPUT_ROLES, None),
+            (f"{name}.priority", "Input priority", PRIORITY, None),
+            (f"{name}.frequency_hz", "Frequency (Hz)", FREQUENCY, None),
+        )))
+    return groups
+
+
+def field_source(config):
+    return dict(config, **{sma["name"]: sma for sma in config.get("smas", [])})
+
+
+def field_value(source, key, default):
+    section, separator, field = key.partition(".")
+    return source.get(section, {}).get(field, default) if separator else source.get(section, default)
+
+
+def render_field(field, source, submitted):
+    key, label, kind, default = field
+    value = field_value(source, key, default)
+    value = submitted.get(key, "" if value is None else str(value))
+    if kind == "text":
+        control = f'<input id="{key}" name="{key}" value="{esc(value)}" maxlength="128">'
+    elif isinstance(kind[0], int):
+        low, high = kind
+        control = (f'<input id="{key}" name="{key}" type="number" step="1" '
+                   f'min="{low}" max="{high}" value="{esc(value)}">')
+    else:
+        options = "".join(
+            f'<option value="{esc(option)}"{" selected" if str(option) == value else ""}>{esc(text)}</option>'
+            for option, text in kind
+        )
+        control = f'<select id="{key}" name="{key}">{options}</select>'
+    return f'<div class="field"><label for="{key}">{label}</label>{control}</div>'
+
+
+def parse_field(field, raw):
+    key, label, kind, _ = field
+    text = raw.strip()
+    if key == "gps.cable_delay_ns":
+        return timing_config.parse_gps_cable_delay(text)
+    if kind == "text":
+        if len(text) > 128:
+            raise ValueError(f"{label} is too long.")
+        return text or None
+    if isinstance(kind[0], int):
+        if not text:
+            return None
+        low, high = kind
+        try:
+            value = int(text)
+        except ValueError:
+            value = low - 1
+        if not low <= value <= high:
+            raise ValueError(f"{label} must be a whole number between {low} and {high}.")
+        return value
+    for value, _ in kind:
+        if text == str(value):
+            return value if value != "" else None
+    raise ValueError(f"Choose a valid value for {label}.")
+
+
+def config_from_form(original, form):
+    config = field_source(original)
+    for _, fields in config_groups():
+        for field in fields:
+            key = field[0]
+            section, separator, name = key.partition(".")
+            value = parse_field(field, form[key])
+            if separator:
+                config[section] = {**config.get(section, {}), name: value}
+            else:
+                config[section] = value
+    config["smas"] = []
+    for name in ("SMA1", "SMA2", "SMA3", "SMA4"):
+        sma = config.pop(name)
+        sma["name"] = name
+        if sma["direction"] != "INPUT":
+            sma.update(role=None, priority=None)
+        if sma["direction"] == "CM4_PPS":
+            sma["frequency_hz"] = 1
+        elif sma["direction"] == "UNUSED":
+            sma["frequency_hz"] = None
+        config["smas"].append(sma)
+    if config["cm4"]["used_as_source"] and config["cm4"]["role"] is None:
+        config["cm4"]["role"] = "TIME_ONLY"
+    if config["network"]["mode"] == "STATIC" and config["network"]["cidr"] is None:
+        config["network"]["cidr"] = 24
+    if config["ptp_role"] == "CLIENT" and config["ptp"]["transport"] == "UNICAST":
+        config["ptp"]["master_ip"] = config["ptp"]["master_ip"] or "10.1.1.11"
+    if (original.get("ptp_role"), timing_config.PtpConfig(**original.get("ptp", {}))) != (
+        config["ptp_role"], timing_config.PtpConfig(**config["ptp"])
+    ):
+        config["manage_ptp_config"] = True
+    return config
+
+
+def validate_saved_config(config):
+    return timing_config.check_config(timing_config.config_from_json_dict(config))
+
+
+def build_config_page(message="", is_error=False, submitted=None, show_warnings=False):
+    try:
+        path = Path(CONFIG_PATH)
+        stamp = path.stat().st_mtime_ns
+        config = read_timing_config(path)
+        saved_delay = config["gps"].get("cable_delay_ns")
+    except (OSError, ValueError):
+        content = "<p>Could not read /etc/startup-dpll.json.</p>"
+    else:
+        verified = read_verified_cable_delay()
+        applied = "No verified readback this boot" if verified is None else f"{verified} ns"
+        saved = "Use receiver setting" if saved_delay is None else f"{saved_delay} ns"
+        source = field_source(config)
+        cards = []
+        for title, fields in config_groups():
+            controls = "".join(render_field(field, source, submitted or {}) for field in fields)
+            cards.append(f"<fieldset><legend>{title}</legend>{controls}</fieldset>")
+        warning_text = ""
+        if show_warnings:
+            try:
+                warnings = validate_saved_config(config).warnings
+            except (KeyError, TypeError, ValueError):
+                warnings = []
+            if warnings:
+                warning_text = "<ul>" + "".join(f"<li>{esc(item)}</li>" for item in warnings) + "</ul>"
+        content = f"""
+        {warning_text}
+        <p>GPS cable delay verified at startup <strong>{applied}</strong> · Saved <strong>{esc(saved)}</strong></p>
+        <form method="post" action="/config">
+            <input type="hidden" name="revision" value="{stamp}">
+            <p>Leave cable delay blank to use the receiver's own setting. SMA input role and priority apply in Input mode.</p>
+            <div class="config-grid">{''.join(cards)}</div>
+            <button type="submit">Save settings</button>
+        </form>
+        <section class="restart">
+            <h2>Apply saved settings</h2>
+            <p>Restarting Switchberry interrupts PPS, PTP, network access and SSH. If the Ethernet IP changes,
+               reconnect at the new address after boot.</p>
+            <form method="post" action="/config/restart">
+                <input type="hidden" name="revision" value="{stamp}">
+                <label class="confirm"><input type="checkbox" name="confirm" value="restart" required>
+                    I’m ready to interrupt timing and network access.</label>
+                <button type="submit">Restart Switchberry</button>
+            </form>
+        </section>"""
+    role = "alert" if is_error else "status"
+    feedback = f'<p class="feedback" role="{role}">{esc(message)}</p>' if message else ""
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Switchberry Configuration</title>
+    <style>
+        {NAV_STYLE}
+        * {{ box-sizing: border-box; }}
+        body {{ font: 1rem system-ui, sans-serif; background: #1a1a2e; color: #e0e0e0;
+                margin: 0; padding: 20px; }}
+        h1 {{ margin: 0; color: #00d4ff; font-size: 1.8rem; }}
+        main {{ max-width: 1030px; }}
+        h2, legend {{ color: #a9b6ee; font-size: 1.15rem; }}
+        fieldset, section {{ border: 1px solid #46547b; border-radius: 8px; min-width: 0;
+                             background: #16213e; padding: 16px; }}
+        fieldset {{ margin: 0; }}
+        .config-grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 285px), 1fr));
+                        gap: 14px; margin: 16px 0; }}
+        .field + .field {{ margin-top: 10px; }}
+        label {{ display: block; margin-bottom: 5px; }}
+        input, select, button {{ font: inherit; padding: 8px 10px; border-radius: 5px; }}
+        .field input, .field select {{ width: 100%; background: #0d1b2a; color: #fff; border: 1px solid #6477a0; }}
+        button {{ background: #00d4ff; color: #101728; border: 0; cursor: pointer; font-weight: 600; }}
+        .restart {{ margin-top: 24px; max-width: 600px; }}
+        .restart h2 {{ margin-top: 0; }}
+        .confirm {{ margin-bottom: 14px; }}
+        .restart button {{ background: #ffd49b; }}
+        .feedback {{ padding: 9px; background: #0d1b2a; border-left: 3px solid #00d4ff; }}
+        .feedback[role=alert] {{ border-color: #ffa49d; }}
+    </style>
+</head>
+<body>
+    <h1>🍓 Switchberry</h1>
+    {navigation("Configuration")}
+    <main>{feedback}{content}</main>
+</body>
+</html>"""
+
+
 class StatusHandler(http.server.BaseHTTPRequestHandler):
+    def config_response(self, status=HTTPStatus.OK, message="", submitted=None, show_warnings=False):
+        content = build_config_page(message, status >= 400, submitted, show_warnings).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(content)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; "
+                         "form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+        self.end_headers()
+        self.wfile.write(content)
+
     def do_GET(self):
         if self.path == "/" or self.path == "/status":
             content = build_html()
@@ -653,13 +971,91 @@ class StatusHandler(http.server.BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(content.encode())))
             self.end_headers()
             self.wfile.write(content.encode())
+        elif self.path == "/config":
+            self.config_response()
+        elif self.path == "/config?saved=1":
+            self.config_response(message="Saved. Restart Switchberry to apply these settings.", show_warnings=True)
         else:
             self.send_response(404)
             self.end_headers()
             self.wfile.write(b"Not Found")
 
+    def do_POST(self):
+        if self.path not in ("/config", "/config/restart"):
+            self.send_error(HTTPStatus.NOT_FOUND)
+            return
+        scheme = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+        host = self.headers.get("Host")
+        if not host or self.headers.get("Origin") != f"{scheme}://{host}":
+            self.send_error(HTTPStatus.FORBIDDEN, "Open the Configuration tab to submit changes")
+            return
+        if self.headers.get_content_type() != "application/x-www-form-urlencoded":
+            self.send_error(HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return
+        try:
+            self.connection.settimeout(5)
+            size = int(self.headers.get("Content-Length", "0"))
+            if not 0 < size <= 8192:
+                raise ValueError
+            payload = self.rfile.read(size)
+            if len(payload) != size:
+                raise ValueError
+            fields = parse_qs(payload.decode("utf-8"), keep_blank_values=True, max_num_fields=64)
+            form = {}
+            for name, values in fields.items():
+                form[name], = values
+            revision = int(form["revision"])
+        except (KeyError, ValueError, OSError):
+            self.config_response(HTTPStatus.BAD_REQUEST, "The form could not be read. Please try again.")
+            return
+        restart = self.path == "/config/restart"
+        try:
+            with CONFIG_WRITE_LOCK:
+                path = Path(CONFIG_PATH).resolve(strict=True)
+                if path.stat().st_mtime_ns != revision:
+                    self.config_response(HTTPStatus.CONFLICT, "Settings changed. Review the latest values and try again.")
+                    return
+                config = read_timing_config(path)
+                if restart:
+                    if form.get("confirm") != "restart":
+                        self.config_response(HTTPStatus.BAD_REQUEST, "Confirm the interruption before restarting.")
+                        return
+                else:
+                    config = config_from_form(config, form)
+                plan = validate_saved_config(config)
+                if plan.errors:
+                    raise ValueError(" ".join(plan.errors))
+                if restart:
+                    schedule_reboot()
+                else:
+                    write_timing_config(path, config, revision)
+        except (KeyError, TypeError, ValueError) as error:
+            self.config_response(HTTPStatus.BAD_REQUEST, str(error), None if restart else form)
+            return
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Warning: Could not process Switchberry configuration: {error}", flush=True)
+            message = "Could not schedule a restart." if restart else "Could not save the settings."
+            self.config_response(HTTPStatus.INTERNAL_SERVER_ERROR, message)
+            return
+        if restart:
+            self.config_response(message="Restart scheduled. Reconnect after Switchberry boots.")
+            return
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", "/config?saved=1")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def log_message(self, format, *args):
         pass
+
+
+def schedule_reboot():
+    # Leave time to send the successful response before systemd shuts down the dashboard.
+    subprocess.run(["/usr/bin/systemd-run", "--quiet", "--unit=switchberry-web-reboot",
+                    "--on-active=5s", "--timer-property=AccuracySec=1s",
+                    "/usr/bin/systemctl", "--no-block", "reboot"],
+                   check=True, timeout=5)
 
 
 def run_https_server(port, cert_file):

@@ -2,7 +2,7 @@
 # switchberry-dhcp-watchdog.sh
 #
 # Periodically checks if eth0 has an IPv4 address when configured for DHCP.
-# If not, retries "nmcli con up" to trigger a new DHCP request.
+# If not, retries the existing NetworkManager DHCP profile by UUID.
 #
 # This is needed because eth0 is always link-UP (connected to the internal
 # KSZ9567 switch), so NetworkManager sees carrier even when no RJ45 cable
@@ -26,19 +26,28 @@ except Exception:
 " 2>/dev/null
 }
 
-# Find the NM connection name for eth0
-get_con_name() {
-    local name
-    name=$(nmcli -t -f NAME,DEVICE con show 2>/dev/null | grep ':eth0$' | head -1 | cut -d: -f1)
-    if [ -z "$name" ]; then
-        name="Wired connection 1"
-    fi
-    echo "$name"
-}
-
 # Check if eth0 has an IPv4 address
 has_ipv4() {
     ip -4 addr show eth0 2>/dev/null | grep -q 'inet '
+}
+
+retry_dhcp() {
+    local state profile
+    read -r state _ < <(LC_ALL=C nmcli -g GENERAL.STATE device show eth0 2>/dev/null)
+    # Retry when disconnected (30), activated without IPv4 (100), or failed (120).
+    # NetworkManager can take 45 seconds to finish an activation already in progress.
+    case "$state" in
+        30|100|120) ;;
+        *) return 0 ;;
+    esac
+
+    profile=$(python3 /usr/local/sbin/apply_network.py --dhcp-profile) || return 0
+    if [ -z "$profile" ]; then
+        echo "No saved eth0 DHCP profile found. Will check again."
+        return 0
+    fi
+    echo "eth0 has no IPv4 address. Requesting DHCP with saved profile $profile."
+    nmcli connection up uuid "$profile" ifname eth0 2>&1 || true
 }
 
 # --- Main ---
@@ -49,8 +58,7 @@ if [ "$MODE" != "DHCP" ]; then
     exit 0
 fi
 
-CON_NAME=$(get_con_name)
-echo "DHCP watchdog started. Connection: '$CON_NAME', checking every ${RETRY_INTERVAL}s"
+echo "DHCP watchdog started for eth0. Retry interval: ${RETRY_INTERVAL}s"
 
 # Handle SIGTERM gracefully
 trap 'echo "DHCP watchdog stopping."; exit 0' SIGTERM SIGINT
@@ -60,8 +68,7 @@ while true; do
         sleep "$STABLE_INTERVAL" &
         wait $!
     else
-        echo "eth0 has no IPv4 address. Requesting DHCP via nmcli con up '$CON_NAME'..."
-        nmcli con up "$CON_NAME" 2>&1 || true
+        retry_dhcp
         sleep "$RETRY_INTERVAL" &
         wait $!
     fi

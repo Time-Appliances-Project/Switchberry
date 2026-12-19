@@ -233,7 +233,12 @@ dpll_set_oper_state() {
 
 # ------------------------------ Time helpers ----------------------------------
 
-now_s() { date +%s; }
+now_s() {
+  local uptime
+  read -r uptime _ < /proc/uptime
+  # Use elapsed time across wall-clock corrections and reserve zero for unset timers.
+  printf '%s\n' "$(( ${uptime%%.*} + 1 ))"
+}
 sleep_s() { sleep "$1"; }
 
 # --------------------------- Per-channel tracking -----------------------------
@@ -283,7 +288,7 @@ in_startup_aggressive() {
 cooldown_ok() {
   local ch="$1" t="$2" cooldown="$3"
   local lr="${last_reset_s[$ch]:-0}"
-  (( t - lr >= cooldown ))
+  (( lr == 0 || t - lr >= cooldown ))
 }
 
 mark_intervention() {
@@ -446,12 +451,12 @@ monitor_channel() {
   update_sticky_and_flap "$ch" "$t" "$st" "$flap_win"
   update_unlock_timer "$ch" "$t" "$st"
 
+  local us="${unlock_since_s[$ch]}" unlocked_for=0
+  if (( us > 0 )); then unlocked_for=$(( t - us )); fi
+
   # Heartbeat every ~10s
   local ls="${last_seen_s[$ch]}"
   if (( t - ls >= 10 )); then
-    local us="${unlock_since_s[$ch]}"
-    local unlocked_for=0
-    if (( us > 0 )); then unlocked_for=$(( t - us )); fi
     log "CHECK: CH$ch state=$st unlocked_for=${unlocked_for}s flap=${flap_count[$ch]} mode=$([[ $aggressive -eq 1 ]] && echo aggressive || echo normal)"
     last_seen_s["$ch"]="$t"
   fi
@@ -468,12 +473,11 @@ monitor_channel() {
   fi
 
   # Decision 2: unlocked too long
-  local us="${unlock_since_s[$ch]}"
-  if (( us > 0 )) && (( t - us >= unlock_sec )); then
+  if (( us > 0 && unlocked_for >= unlock_sec )); then
 
     # Accept steady unlocked state (no ref present): do NOT reset.
     if unlocked_is_acceptable_nochange "$ch" "$t" "$st" "$nochange_accept"; then
-      log "DECIDE: CH$ch unlocked ${t-us}s but NO state changes for >=${nochange_accept}s -> accept (no ref), no reset"
+      log "DECIDE: CH$ch unlocked ${unlocked_for}s but NO state changes for >=${nochange_accept}s -> accept (no ref), no reset"
       # damp repeated logs
       unlock_since_s["$ch"]="$t"
       flap_win_start_s["$ch"]="$t"
@@ -482,7 +486,7 @@ monitor_channel() {
     fi
 
     if cooldown_ok "$ch" "$t" "$cooldown"; then
-      log "DECIDE: CH$ch unlocked ${t-us}s (>=${unlock_sec}s) -> reset"
+      log "DECIDE: CH$ch unlocked ${unlocked_for}s (>=${unlock_sec}s) -> reset"
       force_reset_pulse "$ch" "$pulse"
     else
       log "DECIDE: CH$ch unlocked too long but cooldown active -> no action"
@@ -495,7 +499,7 @@ monitor_channel() {
   # where the DPLL can't settle and phase keeps drifting.
   if is_locked "$st" || is_lockrec "$st" || is_lockacq "$st"; then
     local lpc="${last_phase_check_s[$ch]:-0}"
-    if (( t - lpc >= PHASE_CHECK_INTERVAL_SEC )); then
+    if (( lpc == 0 || t - lpc >= PHASE_CHECK_INTERVAL_SEC )); then
       last_phase_check_s["$ch"]="$t"
       local phase_str; phase_str="$(dplltool get-phase "$ch" 2>/dev/null || echo "0")"
       # phase_str is in seconds (e.g. 3.882000000000e-07)
@@ -512,7 +516,7 @@ monitor_channel() {
         local exceed_dur=$(( t - pes ))
         if (( exceed_dur >= PHASE_EXCEED_SEC )); then
           local lpr="${last_phase_reset_s[$ch]:-0}"
-          if (( t - lpr >= PHASE_RELOCK_COOLDOWN_SEC )); then
+          if (( lpr == 0 || t - lpr >= PHASE_RELOCK_COOLDOWN_SEC )); then
             log "DECIDE: CH$ch state=$st phase=${phase_str}s > ${PHASE_THRESHOLD_SEC}s for ${exceed_dur}s -> relock"
             last_phase_reset_s["$ch"]="$t"
             force_reset_pulse "$ch" "$pulse"
@@ -576,7 +580,7 @@ update_overall_status() {
 
   # If we intervened recently, keep NOT_OK briefly so consumers can safely pause.
   if (( last_any_intervention_s > 0 )) && (( t - last_any_intervention_s < STATUS_INTERVENTION_HOLDOFF_SEC )); then
-    set_status "NOT_OK" "INTERVENING age=${t-last_any_intervention_s}s FREQ(CH$FREQ_CH)=$st_freq $gps_status_str"
+    set_status "NOT_OK" "INTERVENING age=$(( t - last_any_intervention_s ))s FREQ(CH$FREQ_CH)=$st_freq $gps_status_str"
     return 0
   fi
 

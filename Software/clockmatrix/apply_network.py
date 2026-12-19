@@ -25,30 +25,61 @@ def nmcli(*args, dry_run=False):
         print(f"  [DRY RUN] {' '.join(cmd)}")
         return
     print(f"  $ {' '.join(cmd)}")
-    subprocess.run(cmd, check=False)
+    subprocess.run(cmd, check=True)
 
 
-def find_eth0_connection():
-    """Try to find the NM connection name for eth0."""
-    try:
-        out = subprocess.run(
-            ["nmcli", "-t", "-f", "NAME,DEVICE", "con", "show"],
-            capture_output=True, text=True, check=False
-        )
-        for line in out.stdout.strip().split("\n"):
-            parts = line.split(":")
-            if len(parts) >= 2 and parts[1] == "eth0":
-                return parts[0]
-    except Exception:
-        pass
-    return NM_CON_NAME  # fallback
+def find_eth0_connection(dhcp_only=False):
+    """Select an existing Ethernet profile by UUID."""
+    profiles = subprocess.check_output(
+        ["nmcli", "-t", "-f", "UUID,TYPE,DEVICE,AUTOCONNECT-PRIORITY,TIMESTAMP,NAME",
+         "connection", "show"], text=True
+    ).splitlines()
+    candidates = []
+    for profile in profiles:
+        uuid, connection_type, device, autoconnect, timestamp, name = profile.split(":", 5)
+        if connection_type != "802-3-ethernet" or device not in ("eth0", "", "--"):
+            continue
+        if device == "eth0":
+            priority = 0
+        else:
+            interface = subprocess.check_output(
+                ["nmcli", "-g", "connection.interface-name", "connection", "show", "uuid", uuid],
+                text=True,
+            ).strip()
+            if interface == "eth0":
+                priority = 1
+            elif interface in ("", "--") and name == NM_CON_NAME:
+                priority = 2
+            else:
+                continue
+        # Prefer NetworkManager's autoconnect priority and the profile last used
+        # successfully when more than one saved profile is bound to eth0.
+        candidates.append((priority, -int(autoconnect), -int(timestamp or "0"), uuid))
+
+    for _, _, _, uuid in sorted(candidates, key=lambda candidate: candidate[:3]):
+        if dhcp_only:
+            method = subprocess.check_output(
+                ["nmcli", "-g", "ipv4.method", "connection", "show", "uuid", uuid], text=True
+            ).strip()
+            if method != "auto":
+                continue
+        return uuid
+    return None
 
 
 def main():
     parser = argparse.ArgumentParser(description="Apply eth0 network config from Switchberry JSON")
     parser.add_argument("--config", "-c", default=DEFAULT_CONFIG, help="Path to startup-dpll.json")
     parser.add_argument("--dry-run", action="store_true", help="Print changes without applying")
+    parser.add_argument("--dhcp-profile", action="store_true",
+                        help="Print the UUID of the existing eth0 DHCP profile, if present")
     args = parser.parse_args()
+
+    if args.dhcp_profile:
+        profile = find_eth0_connection(dhcp_only=True)
+        if profile:
+            print(profile)
+        return
 
     if not os.path.isfile(args.config):
         print(f"Error: config file not found: {args.config}", file=sys.stderr)
@@ -61,6 +92,9 @@ def main():
     mode = net.get("mode", "DHCP").upper()
 
     con_name = find_eth0_connection()
+    if not con_name:
+        print("Error: no existing NetworkManager profile for eth0", file=sys.stderr)
+        sys.exit(1)
     print(f"Using NetworkManager connection: '{con_name}'")
 
     if mode == "STATIC":

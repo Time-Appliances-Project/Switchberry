@@ -11,6 +11,7 @@ Usage:
 import json
 import argparse
 import os
+import tempfile
 import sys
 
 DEFAULT_CONFIG = "/etc/startup-dpll.json"
@@ -117,6 +118,8 @@ def main():
     parser = argparse.ArgumentParser(description="Generate ptp4l conf files from Switchberry config")
     parser.add_argument("--config", "-c", default=DEFAULT_CONFIG, help="Path to startup-dpll.json")
     parser.add_argument("--outdir", "-o", default=DEFAULT_OUTDIR, help="Output directory for conf files")
+    parser.add_argument("--if-managed", action="store_true",
+                        help="At startup, refresh only PTP settings managed by the web editor")
     args = parser.parse_args()
 
     if not os.path.isfile(args.config):
@@ -126,11 +129,17 @@ def main():
     with open(args.config) as f:
         data = json.load(f)
 
+    managed = data.get("manage_ptp_config") is True
+    if args.if_managed and not managed:
+        return
+
     role = data.get("ptp_role", "NONE")
     ptp = data.get("ptp", {})
     transport = ptp.get("transport", "UNICAST").upper()
-    master_ip = ptp.get("master_ip", "10.1.1.11")
+    master_ip = ptp.get("master_ip") or "10.1.1.11"
     time_traceable = ptp.get("time_traceable", True)
+    settings = json.dumps([role, transport, master_ip, time_traceable])
+    header = f"# Switchberry PTP settings: {settings}\n"
 
     os.makedirs(args.outdir, exist_ok=True)
 
@@ -141,9 +150,6 @@ def main():
             conf = generate_gm_unicast_conf(time_traceable)
 
         out_path = os.path.join(args.outdir, "ptp4l-switchberry-gm.conf")
-        with open(out_path, "w") as f:
-            f.write(conf)
-        print(f"Generated GM ({transport}) config: {out_path}")
 
     elif role == "CLIENT":
         if transport in ("MULTICAST", "L2"):
@@ -152,12 +158,32 @@ def main():
             conf = generate_client_unicast_conf(master_ip)
 
         out_path = os.path.join(args.outdir, "ptp4l-switchberry-client.conf")
-        with open(out_path, "w") as f:
-            f.write(conf)
-        print(f"Generated CLIENT ({transport}) config: {out_path}")
 
     else:
         print(f"PTP role is '{role}', no ptp4l config generated.")
+        return
+
+    if args.if_managed and os.path.isfile(out_path):
+        with open(out_path) as f:
+            if f.readline() == header:
+                return
+    if managed:
+        # Leave the previous file usable if generation stops before it finishes.
+        with tempfile.NamedTemporaryFile(mode="w", dir=args.outdir, delete=False) as tmp:
+            temp_path = tmp.name
+            try:
+                tmp.write(header + conf)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                os.fsync(tmp.fileno())
+                os.replace(temp_path, out_path)
+            finally:
+                if os.path.exists(temp_path):
+                    os.unlink(temp_path)
+    else:
+        with open(out_path, "w") as f:
+            f.write(conf)
+    print(f"Generated {role} ({transport}) config: {out_path}")
 
 
 if __name__ == "__main__":

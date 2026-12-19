@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable Switchberry external PPS after stable ClockMatrix lock
+After=switchberry-apply-timing.service
+Requires=switchberry-apply-timing.service
+PartOf=switchberry-apply-timing.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/apply_timing.py -c /etc/startup-dpll.json --release-external-pps
+Restart=on-failure
+RestartSec=2
+RemainAfterExit=yes

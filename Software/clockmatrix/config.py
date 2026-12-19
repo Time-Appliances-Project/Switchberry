@@ -1,9 +1,36 @@
 #!/usr/bin/env python3
 import json
 import argparse
+from ipaddress import IPv4Address
 from dataclasses import dataclass, asdict
 from enum import Enum
 from typing import List, Optional, Dict
+
+
+GPS_CABLE_DELAY_MIN_NS = -32768
+GPS_CABLE_DELAY_MAX_NS = 32767
+GPS_CABLE_DELAY_READBACK = "/run/switchberry-gps-cable-delay"
+MAX_INPUT_PRIORITY = 18
+MAX_SMA_FREQUENCY_HZ = 250_000_000
+GPS_CABLE_DELAY_INPUT_ERROR = (f"Enter a whole number from {GPS_CABLE_DELAY_MIN_NS} to "
+                               f"{GPS_CABLE_DELAY_MAX_NS} ns, or leave it blank.")
+
+
+def validate_gps_cable_delay(delay: Optional[int]) -> None:
+    if delay is not None and (
+        type(delay) is not int or not GPS_CABLE_DELAY_MIN_NS <= delay <= GPS_CABLE_DELAY_MAX_NS
+    ):
+        raise ValueError(GPS_CABLE_DELAY_INPUT_ERROR)
+
+
+def parse_gps_cable_delay(text: str) -> Optional[int]:
+    text = text.strip()
+    try:
+        delay = int(text, 10) if text else None
+    except ValueError:
+        raise ValueError(GPS_CABLE_DELAY_INPUT_ERROR) from None
+    validate_gps_cable_delay(delay)
+    return delay
 
 
 # ---------- Enums ----------
@@ -35,6 +62,10 @@ class GpsConfig:
     present: bool
     role: Optional[str] = None        # TimeFreqRole value or None if ignored
     priority: Optional[int] = None    # 1 = highest (applied to whichever domain(s) it affects)
+    cable_delay_ns: Optional[int] = None
+
+    def __post_init__(self):
+        validate_gps_cable_delay(self.cable_delay_ns)
 
 
 @dataclass
@@ -197,7 +228,7 @@ def derive_plan(cfg: TimingConfig) -> DerivedPlan:
     if cfg.gps.present:
         # Default GPS priority=1 if not set
         prio = cfg.gps.priority if cfg.gps.priority is not None else 1
-        role_enum = TimeFreqRole(cfg.gps.role)
+        role_enum = TimeFreqRole(cfg.gps.role or TimeFreqRole.NONE.value)
         # Check explicit valid values
         if role_enum == TimeFreqRole.NONE:
             pass  # GPS present but role=NONE -> ignore
@@ -369,8 +400,52 @@ def user_to_hw_sma(user_name: str) -> str:
         return user_name
 
 
-def validate_config(cfg: TimingConfig) -> DerivedPlan:
+def check_config(cfg: TimingConfig) -> DerivedPlan:
+    """Validate settings shared by the command-line wizard and web editor."""
     plan = derive_plan(cfg)
+    network = cfg.network or NetworkConfig()
+    ptp = cfg.ptp or PtpConfig()
+
+    def check_ipv4(label, address):
+        try:
+            IPv4Address(address)
+        except ValueError:
+            plan.errors.append(f"{label} must be an IPv4 address.")
+
+    if network.mode not in ("DHCP", "STATIC"):
+        plan.errors.append("Ethernet address mode must be DHCP or STATIC.")
+    if network.mode == "STATIC":
+        check_ipv4("Ethernet address", network.ip_address)
+        if type(network.cidr) is not int or not 0 <= network.cidr <= 32:
+            plan.errors.append("Ethernet prefix length must be between 0 and 32.")
+        if network.gateway:
+            check_ipv4("Ethernet gateway", network.gateway)
+        if network.dns:
+            for address in network.dns.replace(",", " ").split():
+                check_ipv4("DNS server", address)
+    if ptp.transport not in ("UNICAST", "MULTICAST", "L2"):
+        plan.errors.append("PTP transport must be Unicast, Multicast or Layer 2.")
+    if cfg.ptp_role == "CLIENT" and ptp.transport == "UNICAST":
+        check_ipv4("Unicast PTP grandmaster address", ptp.master_ip or "10.1.1.11")
+    if cfg.cm4.used_as_source and cfg.ptp_role == "GM":
+        plan.errors.append("The CM4 PPS pin receives PPS in grandmaster mode. Disable CM4 as a source.")
+    if cfg.synce.recover_port is not None and not 1 <= cfg.synce.recover_port <= 5:
+        plan.errors.append("The SyncE recovery port must be between 1 and 5.")
+    for label, source in (("GPS", cfg.gps), ("CM4", cfg.cm4), ("SyncE", cfg.synce),
+                          *((hw_to_user_sma(sma.name), sma) for sma in cfg.smas)):
+        if source.priority is not None and not 0 <= source.priority <= MAX_INPUT_PRIORITY:
+            plan.errors.append(f"{label} priority must be between 0 and {MAX_INPUT_PRIORITY}.")
+    for sma in cfg.smas:
+        label = hw_to_user_sma(sma.name)
+        if sma.name == "SMA4" and sma.direction == "OUTPUT":
+            plan.errors.append(f"{label} supports inputs only.")
+        if sma.frequency_hz is not None and not 1 <= sma.frequency_hz <= MAX_SMA_FREQUENCY_HZ:
+            plan.errors.append(f"{label} frequency must be between 1 and {MAX_SMA_FREQUENCY_HZ} Hz.")
+    return plan
+
+
+def validate_config(cfg: TimingConfig) -> DerivedPlan:
+    plan = check_config(cfg)
     ptp_role = PtpRole(cfg.ptp_role)
 
     # Track whether the user configured any FREQ_ONLY sources in the *config*
@@ -594,6 +669,7 @@ def run_wizard(path: str) -> None:
     gps_present = ans == "y"
     gps_role = None
     gps_priority = None
+    gps_cable_delay_ns = None
     used_time_priorities: set = set()   # Ch6 (time domain) assigned priorities
     used_freq_priorities: set = set()   # Ch5 (freq domain) assigned priorities
 
@@ -624,7 +700,15 @@ def run_wizard(path: str) -> None:
             except ValueError:
                 gps_priority = next_prio
             used_time_priorities.add(gps_priority)
-    gps_cfg = GpsConfig(present=gps_present, role=gps_role, priority=gps_priority)
+        while True:
+            delay = input("u-blox antenna cable delay in ns (blank keeps receiver setting): ").strip()
+            try:
+                gps_cable_delay_ns = parse_gps_cable_delay(delay)
+                break
+            except ValueError as error:
+                print(error)
+    gps_cfg = GpsConfig(present=gps_present, role=gps_role, priority=gps_priority,
+                        cable_delay_ns=gps_cable_delay_ns)
 
     # Step 3: CM4 as time source (client/none)
     print("\n")
@@ -913,6 +997,11 @@ def run_wizard(path: str) -> None:
         network=network_cfg,
         ptp=ptp_cfg,
     )
+    plan = check_config(cfg)
+    if plan.errors:
+        for error in plan.errors:
+            print(f"Error: {error}")
+        raise SystemExit(1)
     save_config(path, cfg)
     print("\nYou can now run:")
     print(f"  python3 config.py validate -c {path}")

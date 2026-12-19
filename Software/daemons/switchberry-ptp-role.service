@@ -7,6 +7,7 @@ Wants=switchberry-apply-timing.service
 
 [Service]
 Type=oneshot
+ExecStartPre=/usr/bin/python3 /usr/local/sbin/generate_ptp_conf.py --if-managed
 ExecStart=/usr/local/sbin/switchberry-ptp-role.sh
 
 [Install]

@@ -2,8 +2,8 @@
 [Unit]
 Description=Switchberry apply ClockMatrix timing configuration at boot
 Requires=switchberry-sanity.service
-After=network.target switchberry-sanity.service
-Wants=network.target
+After=network.target switchberry-sanity.service gpsd.service
+Wants=network.target gpsd.service switchberry-pps-startup.service
 
 [Service]
 Type=oneshot

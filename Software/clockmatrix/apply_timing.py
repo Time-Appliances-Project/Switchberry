@@ -2,11 +2,15 @@
 import argparse
 import subprocess
 import math
+import re
+import time
+from pathlib import Path
 from typing import Dict, Tuple
 
 # Import your existing config logic
 # Make sure config.py (the wizard/validate script) is in the same directory or PYTHONPATH.
 from config import TimingConfig, SmaDirection, load_config, derive_plan, PtpRole, TimeFreqRole
+from config import GPS_CABLE_DELAY_READBACK
 
 # ---------- Constants ----------
 DCO_FREQ_HZ = 500_000_000  # 500 MHz nominal DCO frequency (default for 8A3400x)
@@ -18,6 +22,104 @@ def run(cmd, dry_run: bool = False):
     print("RUN:", " ".join(cmd))
     if not dry_run:
         subprocess.run(cmd, check=True)
+
+
+def apply_gps_cable_delay(gps, dry_run: bool = False):
+    delay = gps.cable_delay_ns
+    if not gps.present or delay is None:
+        return
+
+    # gpsd owns the onboard UART. Select that device explicitly if gpsd has others.
+    receiver = "localhost:2947:/dev/ttyAMA5"
+    key = "CFG-TP-ANT_CABLEDELAY"
+    if dry_run:
+        print(f"Would configure and verify u-blox antenna cable delay {delay} ns in RAM")
+        return
+
+    def ubxtool(*args):
+        return subprocess.run(["ubxtool", "-w", "2", *args, receiver],
+                              capture_output=True, text=True, timeout=5, check=True).stdout
+
+    version = None
+    for _ in range(3):
+        try:
+            version = re.search(r"\bPROTVER=(\d+\.\d+)", ubxtool("-p", "MON-VER"))
+        except subprocess.SubprocessError:
+            time.sleep(1)
+        if version:
+            break
+    if not version or int(version[1].split(".")[0]) < 27:
+        raise RuntimeError("no u-blox Gen 9 configuration interface on the onboard GPS")
+
+    # VALSET uses a layer bitmap (1 = RAM); VALGET uses a layer index (0 = RAM).
+    ubxtool("-P", version[1], "-z", f"{key},{delay},1")
+    settings = ubxtool("-P", version[1], "-g", f"{key},0")
+    value = re.search(rf"{key}/0x30050001\s+val\s+(-?\d+)", settings)
+    if not value or int(value[1]) != delay:
+        raise RuntimeError(f"could not verify the requested {delay} ns in receiver RAM")
+    print(f"Applied u-blox antenna cable delay {delay} ns (RAM readback verified)")
+    return delay
+
+
+# Hardware SMA name, OUT_CTRL_1 register, and first front-end mux GPIO line.
+PPS_OUTPUTS = {10: ("SMA2", 0xCAC9, 2), 11: ("SMA1", 0xCAD9, 0)}
+PPS_SQUELCH_DISABLE = 1 << 5
+PPS_SQUELCH_VALUE = 1 << 6
+
+
+def external_pps_outputs(cfg):
+    return [output for output, (name, _, _) in PPS_OUTPUTS.items() for sma in cfg.smas
+            if sma.name == name
+            and sma.direction == "OUTPUT" and sma.frequency_hz in (None, 1)
+            and (output != 11 or cfg.ptp_role != "GM")]
+
+
+def set_pps_output(output, enabled, dry_run=False):
+    operation = "enable" if enabled else "mute"
+    print(f"ClockMatrix Q{output}: {operation} PPS", flush=True)
+    if dry_run:
+        return
+    register = hex(PPS_OUTPUTS[output][1])
+    reply = subprocess.check_output(["dplltool", "--read", register], text=True, timeout=4)
+    settings = int(reply.split()[1], 16)
+    if enabled:
+        updated = settings | PPS_SQUELCH_DISABLE
+    else:
+        updated = settings & ~(PPS_SQUELCH_DISABLE | PPS_SQUELCH_VALUE)
+    if settings != updated:
+        subprocess.run(["dplltool", "--write", register, hex(updated)], check=True, timeout=4)
+
+
+def route_pps_to_sma(output, connected, dry_run=False):
+    pin = PPS_OUTPUTS[output][2]
+    run(["gpioset", "-t", "0", "-c", "gpiochip2",
+         f"{pin}={int(connected)}", f"{pin + 1}=0"], dry_run=dry_run)
+
+
+def release_external_pps(cfg):
+    outputs = external_pps_outputs(cfg)
+    if not outputs or not derive_plan(cfg).channel6_inputs:
+        return
+
+    print("Waiting for ten consecutive locked Ch6 samples within 100 ns", flush=True)
+    consecutive = 0
+    while consecutive < 10:
+        try:
+            state = subprocess.check_output(["dplltool", "get-state", "6"], text=True, timeout=4).strip()
+            phase = float(subprocess.check_output(["dplltool", "get-phase", "6"], text=True, timeout=4))
+            consecutive = consecutive + 1 if state == "LOCKED" and abs(phase) <= 100e-9 else 0
+        except (OSError, ValueError, subprocess.SubprocessError):
+            consecutive = 0
+        if consecutive < 10:
+            time.sleep(1)
+    for output in outputs:
+        # Connect while the output is still digitally muted to avoid an edge from the mux.
+        route_pps_to_sma(output, connected=True)
+        try:
+            set_pps_output(output, enabled=True)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            route_pps_to_sma(output, connected=False)
+            raise
 
 
 # Helper: User (Rear) vs HW (Front) mapping for logging
@@ -117,7 +219,7 @@ def nominal_input_freq_hz(source_name: str, role: TimeFreqRole) -> int:
 
 
 # ---------- Configure board multiplexers via gpioset ----------
-def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
+def configure_muxes(cfg: TimingConfig, dry_run: bool = False, gated_outputs=()):
     """
     Configure all board-level multiplexers via gpioset based on the chosen config.
 
@@ -240,7 +342,7 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
     elif sma1_cfg.direction == "OUTPUT":
         # Route DPLL OUT2 -> SMA1 , output 2, SMA1_MUX_SEL[1:0] = 2'b01
         print(f"SMA1 ({get_user_sma_name('SMA1')}) as OUTPUT: route DPLL OUT2 -> SMA1")
-        run(["gpioset", "-t", "0", "-c", "gpiochip2", "0=1", "1=0"], dry_run=dry_run)
+        route_pps_to_sma(11, connected=11 not in gated_outputs, dry_run=dry_run)
     else:
         # UNUSED:
         # If GPS is present and configured, we can use the "third" state as GPS->SMA1 (11),
@@ -256,7 +358,7 @@ def configure_muxes(cfg: TimingConfig, dry_run: bool = False):
     elif sma2_cfg.direction == "OUTPUT":
         # DPLL OUT3 -> SMA2 , output 2, SMA2_MUX_SEL[1:0] = 2'b01
         print(f"SMA2 ({get_user_sma_name('SMA2')}) as OUTPUT: route DPLL OUT3 -> SMA2")
-        run(["gpioset", "-t", "0", "-c", "gpiochip2", "2=1", "3=0"], dry_run=dry_run)
+        route_pps_to_sma(10, connected=10 not in gated_outputs, dry_run=dry_run)
     elif not raw_cm4_pps:
         # UNUSED: route to unused / floating, output 1, SMA2_MUX_SEL[1:0] = 2'b00
         print(f"SMA2 ({get_user_sma_name('SMA2')}) UNUSED: floating/unused (SMA2_MUX_SEL=00)")
@@ -739,14 +841,42 @@ def apply_timing(config_path: str, dry_run: bool = False):
             print("ERROR:", error)
         raise SystemExit(1)
 
+    gated_outputs = external_pps_outputs(cfg) if plan.channel6_inputs else []
+    for output in gated_outputs:
+        route_pps_to_sma(output, connected=False, dry_run=dry_run)
+        set_pps_output(output, enabled=False, dry_run=dry_run)
+
     print("\n[1/3] Configuring board multiplexers (gpioset)...")
-    configure_muxes(cfg, dry_run=dry_run)
+    configure_muxes(cfg, dry_run=dry_run, gated_outputs=gated_outputs)
+
+    if not dry_run:
+        try:
+            Path(GPS_CABLE_DELAY_READBACK).unlink(missing_ok=True)
+        except OSError as error:
+            print(f"WARNING: Could not clear GPS cable delay readback status: {error}")
+    try:
+        verified_delay = apply_gps_cable_delay(cfg.gps, dry_run=dry_run)
+    except (OSError, subprocess.SubprocessError, RuntimeError) as error:
+        print(f"WARNING: GPS cable delay was not applied: {error}")
+    else:
+        if verified_delay is not None:
+            try:
+                Path(GPS_CABLE_DELAY_READBACK).write_text(f"{verified_delay}\n", encoding="ascii")
+            except OSError as error:
+                print(f"WARNING: Could not record GPS cable delay readback status: {error}")
 
     print("\n[2/3] Configuring DPLL inputs and channel priorities...")
     configure_dpll_inputs(cfg, dry_run=dry_run)
 
     print("\n[3/3] Configuring DPLL outputs...")
     configure_dpll_outputs(cfg, dry_run=dry_run)
+    # Restore outputs that may have been muted under a previous configuration.
+    for output, (name, _, _) in PPS_OUTPUTS.items():
+        if output not in gated_outputs and (
+            (output == 11 and cfg.ptp_role == "GM") or
+            any(sma.name == name and sma.direction == "OUTPUT" for sma in cfg.smas)
+        ):
+            set_pps_output(output, enabled=True, dry_run=dry_run)
 
     print("\nDone applying timing configuration.")
 
@@ -767,9 +897,16 @@ def main():
         action="store_true",
         help="Print commands without executing them.",
     )
+    parser.add_argument("--release-external-pps", action="store_true",
+                        help="Enable external PPS after stable channel 6 lock")
     args = parser.parse_args()
 
-    apply_timing(args.config, dry_run=args.dry_run)
+    if args.release_external_pps:
+        if args.dry_run:
+            parser.error("--release-external-pps cannot be combined with --dry-run")
+        release_external_pps(load_config(args.config))
+    else:
+        apply_timing(args.config, dry_run=args.dry_run)
 
 
 if __name__ == "__main__":

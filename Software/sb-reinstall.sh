@@ -128,13 +128,9 @@ echo "     Disabling stock chronyd (if present)..."
 sudo systemctl disable --now chronyd.service 2>/dev/null || true
 sudo systemctl disable --now chrony.service 2>/dev/null || true
 
-# 3. Clear journal logs
-# Rotate moves current entries to archived files, sleep 2 ensures they're old enough,
-# then vacuum removes all archived journals older than 1 second.
-echo "[3/8] Clearing journal logs..."
+# 3. Rotate the journal so pre-install logs remain available for troubleshooting.
+echo "[3/8] Rotating journal logs..."
 sudo journalctl --rotate
-sleep 2
-sudo journalctl --vacuum-time=1s 2>/dev/null || true
 
 # 4. Install All
 echo "[4/7] Building and Installing software..."
@@ -173,6 +169,9 @@ fi
 echo "========================================"
 echo "    Reinstall Complete — $(date)        "
 echo "========================================"
+echo "The reinstall kept the journal logs. To deliberately clear system-wide journal history, run:"
+echo "  sudo journalctl --rotate --vacuum-time=1s"
+echo "This can delete logs from other services and earlier boots."
 
 # Clean up lock file
 rm -f "$LOCK_FILE"

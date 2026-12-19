@@ -28,6 +28,7 @@ INSTALL ?= install
 SERVICE_FILES := \
     switchberry-sanity.service \
     switchberry-apply-timing.service \
+    switchberry-pps-startup.service \
     switchberry-apply-network.service \
     switchberry-full-init.service \
     switchberry-phy-recovery.service \

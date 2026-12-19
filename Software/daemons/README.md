@@ -123,6 +123,48 @@ sudo make uninstall
 
 ---
 
+## Web configuration and applying changes
+
+The web dashboard's **Configuration** tab edits GPS, PTP, CM4, SyncE, Ethernet,
+and User SMA settings using the same validation as `sb-config.sh`. **Save
+settings** writes `/etc/startup-dpll.json` for the next boot. To apply the saved
+settings immediately, confirm the interruption and select **Restart Switchberry**.
+This reboots the appliance and runs the normal systemd startup sequence. PPS,
+PTP, SSH and the dashboard will be interrupted. If the Ethernet address changes,
+reconnect at the new address after boot. Dashboard users can save and restart
+without signing in.
+
+PTP changes saved through the web editor mark the generated PTP configuration
+for updating at startup. Saves that leave the PTP settings alone do not change
+how existing ptp4l files are managed. On a web-managed profile, startup leaves
+the generated file alone until its saved PTP settings change.
+
+## GPS antenna cable delay
+
+The Configuration tab shows the saved antenna delay and the receiver readback
+verified by timing startup, when available. Enter a measured delay in
+nanoseconds and choose **Save settings**.
+
+You can also use `sb-config.sh` or set `gps.cable_delay_ns` in
+`/etc/startup-dpll.json`. For a measured 197 ns delay, set `"cable_delay_ns": 197`
+inside the `gps` object. Leave the form field blank, omit the JSON field, or use
+`null` to leave the receiver's setting as configured.
+
+On u-blox receivers with the Gen 9 configuration interface (such as the
+NEO-M9N and ZED-F9T), timing startup uses `ubxtool` from `gpsd-clients` to set
+`CFG-TP-ANT_CABLEDELAY` through gpsd. It writes the RAM layer and reads the
+value back before the timing services start. Look for the readback or a
+warning in `journalctl -b -u switchberry-apply-timing`.
+
+## External PPS at startup
+
+When the timing configuration includes a channel 6 reference, external 1 PPS
+on User SMA3 or User SMA4 stays disconnected at the SMA multiplexer and muted
+at the ClockMatrix until ten consecutive samples show channel 6 locked with
+phase error within 100 ns. Once the output starts, it continues through
+holdover. The grandmaster's internal Q11 feed to the CM4 stays available for
+time-of-day synchronization.
+
 ## GPS grandmaster leap-second data
 
 `ts2phc` uses `/usr/share/zoneinfo/leap-seconds.list` from Debian's `tzdata`
