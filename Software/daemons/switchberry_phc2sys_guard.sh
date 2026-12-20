@@ -157,20 +157,9 @@ stop_requested=0
 
 cleanup() {
   stop_requested=1
-  if (( phc2sys_pgid != 0 )); then
-    log "Stopping phc2sys (pgid=$phc2sys_pgid)"
-    kill -TERM "-$phc2sys_pgid" 2>/dev/null || true
-    sleep 0.2
-    kill -KILL "-$phc2sys_pgid" 2>/dev/null || true
-  fi
-  if (( reader_pid != 0 )); then
-    kill -TERM "$reader_pid" 2>/dev/null || true
-  fi
-  [[ -n "$fifo" && -p "$fifo" ]] && rm -f "$fifo" || true
-  write_status "$PHC2SYS_STATUS_FILE" "NOT_OK" "STOPPED"
+  stop_phc2sys STOPPED
   exit 0
 }
-trap cleanup TERM INT
 
 start_phc2sys() {
   write_status "$PHC2SYS_STATUS_FILE" "NOT_OK" "STARTING"
@@ -188,6 +177,8 @@ start_phc2sys() {
   local good_count=0
 
   (
+    # Let an in-progress status write finish before the reader exits.
+    trap 'exit 0' TERM INT
     while IFS= read -r line; do
       echo "$line"
 
@@ -217,9 +208,10 @@ start_phc2sys() {
 }
 
 stop_phc2sys() {
+  local reason="$1"
+
   if (( phc2sys_pgid != 0 )); then
     log "Stopping phc2sys (pgid=$phc2sys_pgid)"
-    write_status "$PHC2SYS_STATUS_FILE" "NOT_OK" "UPSTREAM_LOST"
     kill -TERM "-$phc2sys_pgid" 2>/dev/null || true
     sleep 0.2
     kill -KILL "-$phc2sys_pgid" 2>/dev/null || true
@@ -227,13 +219,17 @@ stop_phc2sys() {
   fi
   if (( reader_pid != 0 )); then
     kill -TERM "$reader_pid" 2>/dev/null || true
+    wait "$reader_pid" 2>/dev/null || true
     reader_pid=0
   fi
   [[ -n "$fifo" && -p "$fifo" ]] && rm -f "$fifo" || true
   fifo=""
+  # The reader can no longer replace this status with a buffered sample.
+  write_status "$PHC2SYS_STATUS_FILE" "NOT_OK" "$reason"
 }
 
 # --- Main ---
+trap cleanup TERM INT
 ROLE_INFO="$(detect_role)"
 read -r PTP_ROLE GPS_PRESENT GPS_ROLE <<< "$ROLE_INFO"
 
@@ -284,14 +280,14 @@ while true; do
 
     if ! upstream_ok; then
       log "Upstream lost — stopping phc2sys"
-      stop_phc2sys
+      stop_phc2sys UPSTREAM_LOST
       break
     fi
 
     # If phc2sys died, break to restart
     if (( phc2sys_pgid != 0 )) && ! kill -0 "$phc2sys_pgid" 2>/dev/null; then
-      write_status "$PHC2SYS_STATUS_FILE" "NOT_OK" "EXITED"
       phc2sys_pgid=0
+      stop_phc2sys EXITED
       break
     fi
 

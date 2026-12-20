@@ -62,7 +62,7 @@ sequenceDiagram
      - `ts2phc-switchberry.service` — disciplines the CM4 Ethernet PHC from the timing chain
      - `ptp4l-switchberry-gm.service` — runs ptp4l as a GM
      - `switchberry-phc2sys.service` — syncs system clock from PHC (gated on ts2phc convergence)
-     - `switchberry-chrony.service` — serves NTP using PHC refclock (gated on ts2phc convergence, GM+GPS only)
+     - `switchberry-chrony.service` — serves NTP from the CM4 system clock (gated on ts2phc convergence, GM+GPS only)
    - **Client:**
      - `ptp4l-switchberry-client.service` — runs ptp4l as a client (often unicast; user supplies GM IP in config)
 	 - `switchberry-cm4-pps-monitor.service` — ensures PPS output from CM4 only when ptp4l is running and locked
@@ -72,7 +72,7 @@ sequenceDiagram
     - **phc2sys guard** (`switchberry_phc2sys_guard.sh`): Supervises `phc2sys` to copy PHC → `CLOCK_REALTIME`.
       In GM mode, gates on ts2phc status. In CLIENT mode, gates on ptp4l being locked (s2 + tight offsets).
       Stops phc2sys when upstream is lost, restarts when recovered.
-    - **chrony guard** (`switchberry_chrony_guard.sh`): Supervises `chronyd` with a PHC refclock config.
+    - **chrony guard** (`switchberry_chrony_guard.sh`) supervises `chronyd` for serving the CM4 system clock over NTP.
       Only runs in GM+GPS mode. Gates on ts2phc convergence (PHC has GPS-accurate time).
       Stops chrony when GPS/DPLL is lost so stale time is never served.
 
@@ -210,8 +210,34 @@ w32tm /stripchart /computer:<switchberry-ip> /samples:3
 ```
 
 ### Expected output
-- **Stratum 1** — direct GPS/PHC hardware reference
+- **Stratum 1** — the CM4 system clock is synchronized through the GPS-disciplined hardware clock
 - **Offset** near zero (a few milliseconds is normal over Ethernet)
 
 > **Note:** `chrony` must be installed on the Switchberry image (`sudo apt install chrony`).
 > The stock `chronyd.service` is automatically disabled by `sb-reinstall.sh` to avoid port conflicts.
+
+### GPS loss and recovery
+
+In GPS grandmaster mode, `ts2phc` uses the GPS timing reference to discipline the
+Ethernet hardware clock. `phc2sys` uses that clock to sync the CM4 system clock.
+Switchberry's Chrony service serves NTP from the CM4 system clock. In the
+default configuration, PTP and NTP stop serving when `ts2phc` loses sync and
+resume when it recovers. The SMA PPS output can continue on the oscillator
+and drift during that interval.
+
+A ZED-F9T can regain a 3D position fix before its timing output returns. In a
+Switchberry V6 bench test, the ClockMatrix reported loss of signal on the
+receiver PPS input after the fix returned with the Galileo time grid selected.
+With the GPS time grid selected before a 68-second controlled receiver pause,
+the receiver PPS returned automatically after about 21 seconds. TimeHAT regained
+stable stratum-1 NTP after about 72 seconds and PTP lock after about 87 seconds.
+These times are measured from receiver resume. The time grid selects the timescale
+for the receiver's pulse. Constellation selection is configured separately.
+
+If NTP does not return after a receiver outage, use the timing guards' journal
+to check whether the ClockMatrix and hardware clock have regained sync:
+
+```bash
+sudo journalctl -b -u switchberry-dpll-monitor -u ts2phc-switchberry \
+  -u switchberry-phc2sys -u switchberry-chrony
+```
