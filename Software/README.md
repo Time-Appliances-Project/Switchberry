@@ -92,12 +92,22 @@ When configured as a **PTP Grandmaster with GPS**, Switchberry automatically ser
 GPS → DPLL → ts2phc → PHC (TAI) → phc2sys (-O -37) → System Clock (UTC) → chrony → NTP
 ```
 
-- **Guard script** (`switchberry_chrony_guard.sh`): Only starts `chronyd` once `ts2phc` has converged. If GPS is lost or the DPLL goes unstable, chrony is stopped so stale time is never served. It restarts automatically when GPS recovers.
-- **Config:** `/etc/switchberry/chrony-switchberry.conf`
-- NTP is **not served** in CLIENT or NONE modes.
+#### Enable NTP
 
-> **Dependency:** `chrony` must be installed: `sudo apt install chrony`.
-> The stock `chronyd.service` is automatically disabled by `sb-reinstall.sh` to prevent port 123 conflicts.
+Select PTP grandmaster mode with GPS in `sb-config.sh`. The Switchberry boot
+sequence starts `switchberry-chrony.service` for this role. The service waits
+for `ts2phc` to converge before serving NTP and restarts Chrony when sync returns
+after reference loss.
+
+If `chronyd` is missing, run `sudo apt install chrony` on Switchberry, then run
+`./sb-reinstall.sh` from the `Software` directory. Reinstall stops and disables
+the distribution's Chrony service so the Switchberry service can use UDP port
+123. The Switchberry service loads `/etc/switchberry/chrony-switchberry.conf`.
+
+An empty `chronyc sources -v` list is expected with that configuration.
+`phc2sys` disciplines the system clock and Chrony serves it in local stratum‑1
+mode. Pool servers in the list can indicate that the distribution service is
+running with its default configuration.
 
 #### Testing NTP from another device
 
@@ -119,7 +129,32 @@ sntp <switchberry-ip>
 w32tm /stripchart /computer:<switchberry-ip> /samples:3
 ```
 
-You should see **Stratum 1** and an offset near zero (a few ms is normal over Ethernet).
+A healthy server replies at **stratum 1**. Client tools differ in whether
+they display the stratum. The reported offset is relative to the client's clock.
+
+#### Debugging NTP on Switchberry
+
+If the client times out or reports a clock selection error, check the services,
+their logs for the current boot, and the process listening on UDP port 123:
+
+```bash
+systemctl status switchberry-chrony switchberry-phc2sys ts2phc-switchberry
+sudo journalctl -b -u switchberry-chrony -u switchberry-phc2sys -u ts2phc-switchberry
+sudo ss -lunp 'sport = :123'
+```
+
+- If the journal reports `chronyd not found`, install the `chrony` package and
+  run the reinstall steps above.
+- If the distribution's Chrony service is active, run `sb-reinstall.sh` to
+  disable it and restore the Switchberry service.
+- If the Switchberry service is active but has no listener, check the
+  `ts2phc-switchberry` journal for loss of the GPS timing reference or an
+  unconverged hardware clock.
+- If `chronyd` is listening, query the Switchberry IP from another device on
+  the same network. Check UDP port 123 reachability if the query still times out.
+
+See [GPS loss and recovery](daemons/README.md#gps-loss-and-recovery) for the
+ZED-F9T recovery test and the ClockMatrix logs to check after a GPS outage.
 
 ### System Clock Sync (GM+GPS and CLIENT)
 

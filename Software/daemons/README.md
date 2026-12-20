@@ -213,8 +213,9 @@ w32tm /stripchart /computer:<switchberry-ip> /samples:3
 - **Stratum 1** — the CM4 system clock is synchronized through the GPS-disciplined hardware clock
 - **Offset** near zero (a few milliseconds is normal over Ethernet)
 
-> **Note:** `chrony` must be installed on the Switchberry image (`sudo apt install chrony`).
-> The stock `chronyd.service` is automatically disabled by `sb-reinstall.sh` to avoid port conflicts.
+See [Enable NTP](../README.md#enable-ntp) for installation and
+[Debugging NTP on Switchberry](../README.md#debugging-ntp-on-switchberry) for
+service status, journal, and UDP port checks.
 
 ### GPS loss and recovery
 
